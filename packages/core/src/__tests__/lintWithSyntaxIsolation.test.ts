@@ -120,6 +120,45 @@ describe('lintNotebookWithSyntaxIsolation', () => {
     expect(result).toHaveLength(3);
   });
 
+  it('blames only the first cell when an unclosed bracket breaks the next one too', async () => {
+    const cells: NotebookCellInput[] = [
+      { code: 'def f(:', cellIndex: 0 },
+      { code: 'print(y)', cellIndex: 1 },
+    ];
+    // Matches real ruff: the open bracket makes the valid second cell look
+    // broken as well.
+    const runLintPass = jest.fn(
+      async (source: string): Promise<RawDiagnostic[]> =>
+        source.includes('def f(:')
+          ? [1, 2].map((line) => ({
+              line,
+              column: 7,
+              code: 'E999',
+              message: 'SyntaxError: invalid syntax',
+            }))
+          : [
+              {
+                line: 1,
+                column: 7,
+                code: 'F821',
+                message: "undefined name 'y'",
+              },
+            ]
+    );
+
+    const result = await lintNotebookWithSyntaxIsolation(
+      cells,
+      'flake8',
+      runLintPass,
+      isFlake8SyntaxErrorOnly
+    );
+
+    expect(result.map((r) => [r.cellIndex, r.code])).toEqual([
+      [0, 'E999'],
+      [1, 'F821'],
+    ]);
+  });
+
   it('stops retrying and returns what it has if no cell can be identified from the syntax error', async () => {
     const cells: NotebookCellInput[] = [{ code: 'x = 1', cellIndex: 0 }];
     // Line 99 is out of range for every cell -> mapDiagnostics drops it,
