@@ -64,6 +64,26 @@ describe('KaggleDomParser', () => {
       expect(parser.getLastExtractionSource()).toBe('dom-scrape');
     });
 
+    it('numbers cells by data-windowed-list-index, not DOM order', async () => {
+      const [first, , last] = Array.from(document.querySelectorAll('.jp-Cell'));
+      first.setAttribute('data-windowed-list-index', '7');
+      last.setAttribute('data-windowed-list-index', '3');
+      const parser = new KaggleDomParser();
+      jest
+        .spyOn(
+          parser as unknown as KaggleDomParserWithPrivates,
+          'requestFromPage'
+        )
+        .mockResolvedValue(null);
+
+      const cells = await parser.extractCells();
+
+      expect(cells.map((c) => [c.uuid, c.cellIndex])).toEqual([
+        ['cell-uuid-0', 7],
+        ['cell-uuid-2', 3],
+      ]);
+    });
+
     it('falls back to DOM scrape when the bridge times out or is unavailable', async () => {
       const parser = new KaggleDomParser();
       jest

@@ -19,6 +19,7 @@ import {
   type PageExtractedCell,
 } from '../page/bridgeProtocol';
 import { createLogger } from './logger';
+import { getWindowedListIndex } from './notebookIndex';
 
 export interface CodeCell {
   code: string;
@@ -252,11 +253,8 @@ export class KaggleDomParser {
       const uuid = el.getAttribute('data-uuid');
       if (uuid) byUuid.set(uuid, el);
 
-      const windowedIndex = el.getAttribute('data-windowed-list-index');
-      if (windowedIndex !== null) {
-        const idx = Number.parseInt(windowedIndex, 10);
-        if (Number.isInteger(idx)) byWindowedIndex.set(idx, el);
-      }
+      const windowedIndex = getWindowedListIndex(el);
+      if (windowedIndex !== null) byWindowedIndex.set(windowedIndex, el);
     });
 
     return cells.map((cell) => {
@@ -291,15 +289,12 @@ export class KaggleDomParser {
     const allCells = root.querySelectorAll('.jp-Cell');
     this.log(`Found ${allCells.length} .jp-Cell elements`);
 
-    let cellIndex = 0;
-    for (const cell of Array.from(allCells)) {
-      // Index counts every `.jp-Cell` (markdown included, in document
-      // order), matching pageExtractor.ts's extractAllCells() convention —
+    for (const [position, cell] of Array.from(allCells).entries()) {
+      // Index counts every `.jp-Cell` (markdown included), matching pageExtractor.ts's extractAllCells() convention —
       // otherwise the bridge and DOM-scrape paths disagree on cellIndex
       // for notebooks with markdown cells interleaved, corrupting sort
       // order and the "Cell N" the UI reports for the same physical cell.
-      const currentIndex = cellIndex;
-      cellIndex++;
+      const cellIndex = getWindowedListIndex(cell) ?? position;
 
       if (!this.isCodeCell(cell)) {
         continue;
@@ -314,7 +309,7 @@ export class KaggleDomParser {
       if (code !== null && code.trim().length > 0) {
         cells.push({
           code,
-          cellIndex: currentIndex,
+          cellIndex,
           uuid: cell.getAttribute('data-uuid'),
           element: cell,
         });
