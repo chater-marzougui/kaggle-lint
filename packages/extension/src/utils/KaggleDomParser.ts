@@ -39,38 +39,44 @@ export class KaggleDomParser {
   }
 
   /**
-   * Detect theme (light/dark) from the notebook body's actual computed
-   * background color. Live-probed against real Kaggle DOM (both light and
-   * dark): `<html>`/`<body>` carry no distinguishing class or data
-   * attribute in either mode (the old `theme--dark` class and `data-theme`
-   * attribute this function used to check for don't exist — dead checks,
-   * removed) — only the computed background color differs, so that's the
-   * one real signal available.
+   * Detect theme (light/dark) from the background actually painted behind
+   * the cells. Kaggle's `<html>`/`<body>` carry no theme class or attribute,
+   * and `<body>`'s own background can't be relied on alone: the overlay has
+   * been seen stuck on light over a dark notebook. So this walks up from a
+   * cell and uses the first element with a real background.
    */
   detectTheme(): 'light' | 'dark' {
-    const body = document.body;
-    if (!body) return 'light';
+    let element: Element | null =
+      document.querySelector('.jp-Cell') ??
+      document.querySelector('.jp-Notebook') ??
+      document.body;
 
-    const bgColor = getComputedStyle(body).backgroundColor;
-    this.log(`detectTheme: body background-color = ${bgColor}`);
-    return this.isDarkColor(bgColor) ? 'dark' : 'light';
+    while (element) {
+      const color = getComputedStyle(element).backgroundColor;
+      const brightness = this.getBrightness(color);
+      if (brightness !== null) {
+        this.log(`detectTheme: ${color} on <${element.tagName}>`);
+        return brightness < 128 ? 'dark' : 'light';
+      }
+      element = element.parentElement;
+    }
+    return 'light';
   }
 
   /**
-   * A simple average-brightness threshold rather than exact color
-   * matching, so small palette tweaks on Kaggle's side don't silently
-   * break detection again. Fully transparent (alpha 0, e.g. an unstyled
-   * jsdom/default body with no background set at all) is treated as
-   * "no real signal" rather than literally black.
+   * Average brightness (0-255) rather than exact color matching, so small
+   * palette tweaks on Kaggle's side don't break detection. Null means no
+   * usable signal: an unrecognized format, or a color transparent enough
+   * that whatever is behind it is what the user sees.
    */
-  private isDarkColor(color: string): boolean {
+  private getBrightness(color: string): number | null {
     const match = color.match(
       /rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/
     );
-    if (!match) return false;
+    if (!match) return null;
     const [, r, g, b, a] = match;
-    if (a !== undefined && Number(a) === 0) return false;
-    return (Number(r) + Number(g) + Number(b)) / 3 < 128;
+    if (a !== undefined && Number(a) < 0.5) return null;
+    return (Number(r) + Number(g) + Number(b)) / 3;
   }
 
   /**

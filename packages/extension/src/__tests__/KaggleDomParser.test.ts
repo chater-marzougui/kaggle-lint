@@ -124,6 +124,24 @@ describe('KaggleDomParser', () => {
       expect(new KaggleDomParser().detectTheme()).toBe('light');
     });
 
+    it('returns "dark" when only an element behind the cells is painted dark', () => {
+      document.body.innerHTML = `<div class="jp-Notebook" style="background-color: rgb(32, 33, 36)">${fixtureHtml}</div>`;
+      expect(new KaggleDomParser().detectTheme()).toBe('dark');
+    });
+
+    it('prefers the background behind the cells over the body background', () => {
+      document.body.style.backgroundColor = 'rgb(255, 255, 255)';
+      document.body.innerHTML = `<div class="jp-Notebook" style="background-color: rgb(32, 33, 36)">${fixtureHtml}</div>`;
+      expect(new KaggleDomParser().detectTheme()).toBe('dark');
+    });
+
+    it('looks past a mostly transparent tint on the cell', () => {
+      document.body.style.backgroundColor = 'rgb(28, 29, 32)';
+      const cell = document.querySelector('.jp-Cell') as HTMLElement;
+      cell.style.backgroundColor = 'rgba(255, 255, 255, 0.1)';
+      expect(new KaggleDomParser().detectTheme()).toBe('dark');
+    });
+
     it('returns "light" by default (unstyled body)', () => {
       expect(new KaggleDomParser().detectTheme()).toBe('light');
     });
