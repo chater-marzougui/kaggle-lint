@@ -10,8 +10,8 @@
  *
  * This function keeps the whole-notebook pass as the fast/common path,
  * and only falls back — one broken cell at a time — when a pass returns
- * nothing but syntax-error diagnostics: it excludes the offending cell(s)
- * (keeping their syntax-error findings, correctly cell-mapped) and re-runs
+ * nothing but syntax-error diagnostics: it excludes the first offending cell
+ * (keeping its syntax-error findings, correctly cell-mapped) and re-runs
  * the pass on the remaining cells, so every cell that DOES parse still
  * gets full cross-cell-aware linting. Bounded by cells.length + 1 attempts
  * — each retry must exclude at least one more cell or the loop stops.
@@ -46,14 +46,18 @@ export async function lintNotebookWithSyntaxIsolation(
       return [...collected, ...mapped];
     }
 
-    const badCellIndexes = new Set(
-      mapped.map((diagnostic) => diagnostic.cellIndex)
+    // An unclosed bracket makes the cells after it look broken too, so blame
+    // only the first one and check the others again without it.
+    const firstBadCell = Math.min(
+      ...mapped.map((diagnostic) => diagnostic.cellIndex)
     );
     const nextWorkingCells = workingCells.filter(
-      (cell) => !badCellIndexes.has(cell.cellIndex)
+      (cell) => cell.cellIndex !== firstBadCell
     );
 
-    collected.push(...mapped);
+    collected.push(
+      ...mapped.filter((diagnostic) => diagnostic.cellIndex === firstBadCell)
+    );
 
     if (nextWorkingCells.length === workingCells.length) {
       // Couldn't identify which cell to exclude (e.g. the diagnostic's
