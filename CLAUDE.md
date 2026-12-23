@@ -14,7 +14,7 @@ Run from repo root unless noted.
 npm install                # install all workspace deps
 npm run build              # turbo run build — builds core → ui-components → extension in dependency order
 npm run dev                # turbo run dev --parallel — watch mode for all packages
-npm test                   # turbo run test (only packages/core has tests)
+npm test                   # turbo run test (jest in packages/core and packages/extension)
 npm run lint                # turbo run lint (eslint per package)
 npm run lint:fix           # eslint --fix across packages/
 npm run type-check         # turbo run type-check (tsc --noEmit per package)
@@ -26,15 +26,13 @@ Single package / single test:
 ```bash
 cd packages/core && npm run build          # tsc && copy pyodide assets into dist/pyodide
 cd packages/core && npm test               # jest
-cd packages/core && npx jest UndefinedVariablesRule.test.ts   # single test file
+cd packages/core && npx jest buildNotebookSource.test.ts   # single test file
 cd packages/core && npm run test:watch
 cd packages/extension && npm run build      # webpack --config webpack.config.js
 cd packages/extension && npm run dev        # webpack --watch
 ```
 
 Loading the built extension: `npm run build`, then load `packages/extension/dist/` as an unpacked extension via `chrome://extensions`.
-
-Standalone linter demo (no extension install needed): `cd old-linter && python3 -m http.server 8000`, then open `http://localhost:8000/test/linter-demo.html` and upload a `.ipynb` file.
 
 ## Architecture
 
@@ -60,16 +58,13 @@ React components only (`Overlay`, `ErrorList`, `ErrorItem`), CSS-modules-style s
 
 Wires core + ui-components into a Chrome MV3 extension via webpack.
 
-- Two entry points: `content/index.tsx` (injected into Kaggle notebook pages, mounts `ContentApp`) and `popup/index.tsx` (toolbar popup, mounts `PopupApp`).
-- `utils/KaggleDomParser.ts` — scrapes Python source out of Kaggle's Jupyter/CodeMirror 6 DOM (`.jp-Cell` / `.jp-CodeCell` / `.cm-editor`), with a CM6-API extraction path and a DOM-textContent fallback. This is inherently coupled to Kaggle's current notebook markup and is the most likely thing to break if Kaggle changes their frontend.
-- `utils/CodeMirrorManager.ts` — syncs extracted cells for downstream use.
+- Main entry points (`background/`, `offscreen/` and `page/pageExtractor.ts` are also separate webpack entries): `content/index.tsx` (injected into Kaggle notebook pages, mounts `ContentApp`) and `popup/index.tsx` (toolbar popup, mounts `PopupApp`).
+- `page/pageExtractor.ts` — MAIN-world script (a separate manifest content script) and the primary way cells are read: full source from JupyterLab's own model (`window.jupyterapp` … `model.sharedModel.getSource()`), regardless of what Kaggle has rendered. Falls back to `.cm-line` text if the model is unreadable. Also handles scroll-to-line and in-editor line markers, since only MAIN world can reach the CodeMirror `EditorView`. It has no `chrome.*` access; it talks to the content script over `window.postMessage` (`page/bridgeProtocol.ts`).
+- `utils/KaggleDomParser.ts` — isolated-world client for that bridge. If the bridge doesn't reply within 1.5s, it scrapes rendered `.cm-line` text itself. Both DOM fallbacks only see rendered lines and number cells by `data-windowed-list-index`, not DOM order. All of this is coupled to Kaggle's undocumented frontend and is the most likely thing to break; read `docs/kaggle-dom-reference.md` before changing it.
+- `utils/CodeMirrorManager.ts` — the cell store that linting reads from. A `'model'` read is complete and replaces the store; DOM-fallback reads are partial and only merge into it.
 - `content/ContentApp.tsx` is the central control loop: extracts cells → sends them to whichever engine (`flake8` or `ruff`) `settings.linterEngine` names, via `EngineClient` (`chrome.runtime` messaging to the background service worker, which relays to the offscreen document) → lints → feeds errors into `<Overlay>`. Settings are persisted via `chrome.storage.sync` and pushed to the content script via `chrome.runtime.onMessage` (`runLinter` / `toggleOverlay` / `settingsChanged` message types) from the popup. Keyboard shortcuts (Ctrl+Shift+L re-lint, Ctrl+Shift+H toggle overlay) are bound directly in this component.
-- `webpack.config.js` copies `manifest.json`, icons, `Overlay.css` from ui-components, `popup.css` from **`old-linter/src/popup/popup.css`**, and `pyodide/` from `packages/core/dist/pyodide` — the extension build has a real (not just historical) dependency on `old-linter/`, not only on the two other workspace packages.
-- `manifest.json` content script matches are scoped to `kaggle.com/code/*/*/edit` and Kaggle's Jupyter proxy domain; `web_accessible_resources` is wide open (`<all_urls>`) to allow the Pyodide/CDN loading path.
-
-### `old-linter/`
-
-Original vanilla-JS implementation. Treated as a migration reference in most of the codebase, but the extension's webpack build still pulls `popup.css` from here directly — don't delete without updating `packages/extension/webpack.config.js`.
+- `webpack.config.js` copies `manifest.json`, icons, `Overlay.css` from ui-components, `popup.css` from `src/popup/popup.css`, `pyodide/` from `packages/core/dist/pyodide`, and the ruff `.wasm` from `@astral-sh/ruff-wasm-web`.
+- `manifest.json` content script matches are scoped to `kaggle.com/code/*/*/edit` and Kaggle's Jupyter proxy domain; `web_accessible_resources` exposes only `pyodide/*` and `icons/*`, to those same two origins.
 
 ## CI
 

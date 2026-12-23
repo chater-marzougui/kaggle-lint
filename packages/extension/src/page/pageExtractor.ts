@@ -21,6 +21,7 @@ import {
   type LineMarkerTarget,
   type ApplyLineMarkersResponseMessage,
 } from './bridgeProtocol';
+import { getWindowedListIndex } from '../utils/notebookIndex';
 
 const LOADED_MARKER = '__kaggleLintPageExtractorLoaded';
 
@@ -158,6 +159,10 @@ function extractEditorText(editor: Element): string | null {
  * full ~35,000-character source. `model.id` is the notebook's own stable
  * per-cell identifier — more authoritative than reading a `data-uuid`
  * DOM attribute, since the model is presumably what sets it.
+ *
+ * An empty array means the model was read and the notebook has no code —
+ * authoritative, so the caller can drop cells it stored earlier. Null means
+ * the model couldn't be read, and the caller should try the DOM.
  */
 function extractViaJupyterModel(): PageExtractedCell[] | null {
   try {
@@ -168,13 +173,22 @@ function extractViaJupyterModel(): PageExtractedCell[] | null {
     }
 
     const results: PageExtractedCell[] = [];
+    let unreadable = false;
     widgets.forEach((cellWidget: JupyterCellWidget, index: number) => {
       const model = cellWidget?.model;
-      if (!model || model.type !== 'code') {
+      if (!model?.type) {
+        unreadable = true;
+        return;
+      }
+      if (model.type !== 'code') {
         return;
       }
       const source = model.sharedModel?.getSource?.();
-      if (typeof source !== 'string' || source.trim().length === 0) {
+      if (typeof source !== 'string') {
+        unreadable = true;
+        return;
+      }
+      if (source.trim().length === 0) {
         return;
       }
       results.push({
@@ -184,7 +198,7 @@ function extractViaJupyterModel(): PageExtractedCell[] | null {
       });
     });
 
-    return results.length > 0 ? results : null;
+    return results.length === 0 && unreadable ? null : results;
   } catch {
     return null;
   }
@@ -192,9 +206,8 @@ function extractViaJupyterModel(): PageExtractedCell[] | null {
 
 /**
  * DOM-based fallback for frames without a reachable Jupyter model (or if
- * the model shape above ever changes). Walks every `.jp-Cell` to build
- * notebook-order indices (all cells, code or not — indices must match
- * notebook order exactly, mirroring old-linter/src/pageInjection.js:28-37),
+ * the model shape above ever changes). Numbers every `.jp-Cell` (code or
+ * not) by its windowed-list index, or by DOM position if that's absent,
  * then extracts text for every `.jp-CodeCell .cm-editor` via the CM6 API
  * (currently never resolves on Kaggle's live DOM — see the doc comment on
  * extractViaJupyterModel above) or `.cm-line` scraping.
@@ -202,7 +215,9 @@ function extractViaJupyterModel(): PageExtractedCell[] | null {
 function extractAllCellsViaDom(): PageExtractedCell[] {
   const allCells = Array.from(document.querySelectorAll('.jp-Cell'));
   const indexMap = new Map<Element, number>();
-  allCells.forEach((cell, index) => indexMap.set(cell, index));
+  allCells.forEach((cell, position) =>
+    indexMap.set(cell, getWindowedListIndex(cell) ?? position)
+  );
 
   const editors = Array.from(
     document.querySelectorAll('.jp-CodeCell .cm-editor')

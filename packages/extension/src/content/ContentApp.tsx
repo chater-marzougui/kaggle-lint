@@ -12,6 +12,7 @@ import { CodeMirrorManager } from '../utils/CodeMirrorManager';
 import { EngineClient } from '../engine/EngineClient';
 import { createLogger, setDebugEnabled } from '../utils/logger';
 import { applyLineMarkers, clearAllLineMarkers } from './lineMarkers';
+import { createNewCellDetector } from './newCellDetector';
 import { parseIgnoreCodes } from './parseIgnoreCodes';
 import { LINT_STATS, type LintStatsMessage } from '../background/statsProtocol';
 import type { OverlayUiState } from '@kaggle-lint/ui-components';
@@ -183,6 +184,9 @@ export const ContentApp: React.FC = () => {
     logger.log('Starting lint...');
     logger.log('Current settings:', settings);
 
+    // Kaggle's styles can finish loading after the mount-time checks below.
+    setTheme(domParser.detectTheme());
+
     let lintStartTime = 0;
 
     try {
@@ -316,12 +320,10 @@ export const ContentApp: React.FC = () => {
   /**
    * Detect theme on mount and re-detect whenever it might have changed.
    * Live-probed against real Kaggle DOM: `<html>`/`<body>` carry no
-   * observable class/attribute signal in either mode, only the computed
-   * background color differs (see KaggleDomParser.detectTheme), and
-   * nothing ever mutates that color's underlying DOM state while the page
-   * is open — the only real trigger for it changing is the OS/browser
-   * color-scheme preference. detectTheme() still reads the real DOM
-   * background as the source of truth (not matchMedia's own value)
+   * observable class/attribute signal in either mode, only computed
+   * background colors differ (see KaggleDomParser.detectTheme), so there is
+   * no attribute to observe. runLinter() also re-detects on every lint.
+   * detectTheme() still reads the real DOM background as the source of truth (not matchMedia's own value)
    * in case Kaggle ever adds an in-app override independent of it; the
    * media query here is only used as a "something may have changed,
    * re-check" signal, same technique PopupApp.tsx already uses for its
@@ -594,7 +596,8 @@ export const ContentApp: React.FC = () => {
    * cell) regardless of focus — the deleted cell's own content is gone,
    * so "does its editor have focus" is meaningless, but its stale errors
    * still need clearing without the user having to press Ctrl+Shift+L
-   * themselves (found during Task 7's manual gate).
+   * themselves (found during Task 7's manual gate). Likewise for a cell
+   * that wasn't there before (e.g. pasted), which never has focus.
    */
   useEffect(() => {
     if (!settingsLoaded) return undefined;
@@ -611,7 +614,13 @@ export const ContentApp: React.FC = () => {
 
     const overlayRoot = document.getElementById('kaggle-linter-root');
 
+    const hasNewCell = createNewCellDetector(document);
+
     const observer = new MutationObserver((mutations) => {
+      if (hasNewCell(mutations)) {
+        scheduleRelint();
+        return;
+      }
       for (const mutation of mutations) {
         const removedCell = Array.from(mutation.removedNodes).some(
           (node) =>

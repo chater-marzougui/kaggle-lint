@@ -16,7 +16,6 @@ kaggle-lint/
 │   ├── core/            @kaggle-lint/core          — shared notebook/lint logic (pure TS, no DOM)
 │   ├── ui-components/   @kaggle-lint/ui-components — React overlay UI
 │   └── extension/       @kaggle-lint/extension     — Chrome MV3 extension (webpack)
-├── old-linter/          original vanilla-JS extension (reference + still a build input, see below)
 ├── turbo.json           task pipeline
 ├── tsconfig.base.json   shared strict TS config
 └── .github/workflows/   ci.yml (lint/type-check/test/build), release.yml (tag → zip → GitHub release)
@@ -91,7 +90,7 @@ The background service worker + offscreen document (added in Milestone 3) exist 
 
 1. On mount: detect theme, load `linterSettings` from `chrome.storage.sync`, schedule first lint after 1 s plus a one-time catch-up lint at 4 s (Kaggle's cell content sometimes finishes loading after the first pass).
 2. `runLinter()`: `KaggleDomParser.extractCells()` → merge into `CodeMirrorManager`'s store → lint from the store (survives cells Kaggle has unloaded), enriched with live element references → `EngineClient.lintNotebook(settings.linterEngine, cells, ignoreCodes)` → `setErrors()` → `<Overlay/>` renders them, sorted by severity then cell position.
-3. Re-lint triggers: Ctrl+Shift+L, popup "Re-lint Now"/settings-changed messages, and a debounced `MutationObserver` on `.cm-content` scoped to whichever cell currently has focus (added in Milestone 2 — the "no real-time linting" gap, finding F8, is resolved).
+3. Re-lint triggers: Ctrl+Shift+L, popup "Re-lint Now"/settings-changed messages, and a debounced `MutationObserver` on `.cm-content` scoped to whichever cell currently has focus, plus any cell being added (e.g. pasted) or removed (added in Milestone 2 — the "no real-time linting" gap, finding F8, is resolved).
 4. The `runLinterRef` indirection pattern (a ref holding the latest `runLinter` closure, read by effects instead of depended on directly) means no effect lists `runLinter` in its dependency array — the infinite re-lint loop (finding F2) is resolved since Milestone 1.
 
 ### Code extraction (`utils/KaggleDomParser.ts`, `page/pageExtractor.ts`)
