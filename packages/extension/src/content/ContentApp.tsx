@@ -12,6 +12,7 @@ import { CodeMirrorManager } from '../utils/CodeMirrorManager';
 import { EngineClient } from '../engine/EngineClient';
 import { createLogger, setDebugEnabled } from '../utils/logger';
 import { applyLineMarkers, clearAllLineMarkers } from './lineMarkers';
+import { createLintQueue, fingerprint } from './lintQueue';
 import { createNewCellDetector } from './newCellDetector';
 import { parseIgnoreCodes } from './parseIgnoreCodes';
 import { LINT_STATS, type LintStatsMessage } from '../background/statsProtocol';
@@ -166,163 +167,181 @@ export const ContentApp: React.FC = () => {
   const domParser = React.useRef(new KaggleDomParser()).current;
   const codeMirrorManager = React.useRef(new CodeMirrorManager()).current;
 
-  const runLinterRef = React.useRef<() => Promise<void>>(async () => {});
-  const isLintingRef = React.useRef(false);
+  // Always the newest settings, even for a lint that had to wait its turn.
+  const runLinterRef = React.useRef(
+    createLintQueue((onlyIfChanged) => lintOnceRef.current(onlyIfChanged))
+  );
+  const lintOnceRef = React.useRef<(onlyIfChanged: boolean) => Promise<void>>(
+    async () => {}
+  );
+  const lastLintedRef = React.useRef<string | null>(null);
   const visibleRef = React.useRef(visible);
 
   /**
-   * Run the linter
+   * Lint the notebook once. Call runLinterRef instead, which takes turns.
+   * With onlyIfChanged, stops early if the notebook is what was last linted:
+   * scrolling adds and removes cell elements without changing anything.
    */
-  const runLinter = useCallback(async () => {
-    if (isLintingRef.current) {
-      logger.log('Already linting, skipping...');
-      return;
-    }
+  const lintOnce = useCallback(
+    async (onlyIfChanged: boolean) => {
+      if (!onlyIfChanged) setIsLinting(true);
+      logger.log('Starting lint...');
+      logger.log('Current settings:', settings);
 
-    isLintingRef.current = true;
-    setIsLinting(true);
-    logger.log('Starting lint...');
-    logger.log('Current settings:', settings);
+      // Kaggle's styles can finish loading after the mount-time checks below.
+      setTheme(domParser.detectTheme());
 
-    // Kaggle's styles can finish loading after the mount-time checks below.
-    setTheme(domParser.detectTheme());
+      let lintStartTime = 0;
 
-    let lintStartTime = 0;
-
-    try {
-      lintStartTime = performance.now();
-      // Extract cells from DOM (MAIN-world bridge, DOM-scrape fallback)
-      const cells = await domParser.extractCells();
-      logger.log(`Extracted ${cells.length} cells`);
-
-      // The Jupyter-model path (pageExtractor.ts's extractViaJupyterModel)
-      // is rendering-independent — it reads every cell's source straight
-      // off the notebook model via sharedModel.getSource(), so it sees
-      // cells Kaggle has virtualized out of the DOM just as reliably as
-      // ones currently rendered. That result is a complete, authoritative
-      // sweep, so the store can safely be replaced: a cell the user
-      // deleted simply isn't in the new sweep and drops out (F34). Both
-      // DOM-based paths — the bridge's own internal DOM fallback, and this
-      // class's isolated-world DOM-scrape fallback used when the bridge
-      // doesn't respond at all — only ever see cells/lines Kaggle
-      // currently has mounted, so they stay merge-only; replacing on a
-      // partial sweep would wipe exactly the virtualized-out coverage this
-      // store exists to provide.
-      if (domParser.getLastExtractionSource() === 'model') {
-        codeMirrorManager.clear();
-      }
-      codeMirrorManager.syncCells(cells);
-
-      // Lint from the store (survives cells Kaggle has unloaded from the
-      // DOM), enriched with live element references from this extraction
-      // pass so error-click-to-scroll keeps working.
-      const elementByCellId = new Map(
-        cells.map((cell) => [
-          codeMirrorManager.getCellId(cell.cellIndex, cell.uuid ?? null),
-          cell.element ?? null,
-        ])
-      );
-      const cellsForLinting = codeMirrorManager.getAllCells().map((stored) => ({
-        code: stored.code,
-        cellIndex: stored.cellIndex,
-        uuid: stored.uuid,
-        element:
-          elementByCellId.get(
-            codeMirrorManager.getCellId(stored.cellIndex, stored.uuid)
-          ) ?? null,
-      }));
-
-      // The protocol is JSON-only (no DOM elements cross chrome.runtime
-      // messaging), so strip elements before sending and re-attach them
-      // to the returned errors by cellIndex — error-click-to-scroll needs
-      // them.
-      const {
-        codes: ignoreCodes,
-        debugRequested,
-        invalidTokens,
-      } = parseIgnoreCodes(
-        settings.linterEngine === 'flake8'
-          ? settings.flake8IgnoreCodes
-          : settings.ruffIgnoreCodes
-      );
-      setDebugEnabled(debugRequested);
-      if (invalidTokens.length > 0) {
-        // Not gated behind DEBUG — a typo silently doing nothing is exactly
-        // the kind of thing a user needs to actually see, not dig for.
-        logger.warn(
-          `Ignoring ignore-code(s) that aren't a real code (expected letters+digits, e.g. E501): ${invalidTokens.join(', ')}`
-        );
-      }
-
-      logger.log(`Running ${settings.linterEngine} engine...`);
-      setEngineStatus('loading');
-
-      let lintErrors;
       try {
-        const cellByCellIndex = new Map(
-          cellsForLinting.map((cell) => [
-            cell.cellIndex,
-            { element: cell.element, uuid: cell.uuid },
+        lintStartTime = performance.now();
+        // Extract cells from DOM (MAIN-world bridge, DOM-scrape fallback)
+        const cells = await domParser.extractCells();
+        logger.log(`Extracted ${cells.length} cells`);
+
+        // Only a model read is complete enough to compare.
+        const content =
+          domParser.getLastExtractionSource() === 'model'
+            ? fingerprint(cells)
+            : null;
+        if (onlyIfChanged && content && content === lastLintedRef.current) {
+          logger.log('Notebook unchanged, nothing to lint');
+          return;
+        }
+        setIsLinting(true);
+
+        // The Jupyter-model path (pageExtractor.ts's extractViaJupyterModel)
+        // is rendering-independent — it reads every cell's source straight
+        // off the notebook model via sharedModel.getSource(), so it sees
+        // cells Kaggle has virtualized out of the DOM just as reliably as
+        // ones currently rendered. That result is a complete, authoritative
+        // sweep, so the store can safely be replaced: a cell the user
+        // deleted simply isn't in the new sweep and drops out (F34). Both
+        // DOM-based paths — the bridge's own internal DOM fallback, and this
+        // class's isolated-world DOM-scrape fallback used when the bridge
+        // doesn't respond at all — only ever see cells/lines Kaggle
+        // currently has mounted, so they stay merge-only; replacing on a
+        // partial sweep would wipe exactly the virtualized-out coverage this
+        // store exists to provide.
+        if (domParser.getLastExtractionSource() === 'model') {
+          codeMirrorManager.clear();
+        }
+        codeMirrorManager.syncCells(cells);
+
+        // Lint from the store (survives cells Kaggle has unloaded from the
+        // DOM), enriched with live element references from this extraction
+        // pass so error-click-to-scroll keeps working.
+        const elementByCellId = new Map(
+          cells.map((cell) => [
+            codeMirrorManager.getCellId(cell.cellIndex, cell.uuid ?? null),
+            cell.element ?? null,
           ])
         );
-        const rawErrors = await engineClientRef.lintNotebook(
-          settings.linterEngine,
-          cellsForLinting.map(({ code, cellIndex }) => ({ code, cellIndex })),
-          ignoreCodes
+        const cellsForLinting = codeMirrorManager
+          .getAllCells()
+          .map((stored) => ({
+            code: stored.code,
+            cellIndex: stored.cellIndex,
+            uuid: stored.uuid,
+            element:
+              elementByCellId.get(
+                codeMirrorManager.getCellId(stored.cellIndex, stored.uuid)
+              ) ?? null,
+          }));
+
+        // The protocol is JSON-only (no DOM elements cross chrome.runtime
+        // messaging), so strip elements before sending and re-attach them
+        // to the returned errors by cellIndex — error-click-to-scroll needs
+        // them.
+        const {
+          codes: ignoreCodes,
+          debugRequested,
+          invalidTokens,
+        } = parseIgnoreCodes(
+          settings.linterEngine === 'flake8'
+            ? settings.flake8IgnoreCodes
+            : settings.ruffIgnoreCodes
         );
-        lintErrors = rawErrors.map((error) => {
-          const cell = cellByCellIndex.get(error.cellIndex);
-          return {
-            ...error,
-            element: cell?.element ?? null,
-            uuid: cell?.uuid ?? null,
+        setDebugEnabled(debugRequested);
+        if (invalidTokens.length > 0) {
+          // Not gated behind DEBUG — a typo silently doing nothing is exactly
+          // the kind of thing a user needs to actually see, not dig for.
+          logger.warn(
+            `Ignoring ignore-code(s) that aren't a real code (expected letters+digits, e.g. E501): ${invalidTokens.join(', ')}`
+          );
+        }
+
+        logger.log(`Running ${settings.linterEngine} engine...`);
+        setEngineStatus('loading');
+
+        let lintErrors;
+        try {
+          const cellByCellIndex = new Map(
+            cellsForLinting.map((cell) => [
+              cell.cellIndex,
+              { element: cell.element, uuid: cell.uuid },
+            ])
+          );
+          const rawErrors = await engineClientRef.lintNotebook(
+            settings.linterEngine,
+            cellsForLinting.map(({ code, cellIndex }) => ({ code, cellIndex })),
+            ignoreCodes
+          );
+          lintErrors = rawErrors.map((error) => {
+            const cell = cellByCellIndex.get(error.cellIndex);
+            return {
+              ...error,
+              element: cell?.element ?? null,
+              uuid: cell?.uuid ?? null,
+            };
+          });
+          setEngineStatus('ready');
+          logger.log(
+            `${settings.linterEngine} engine found ${lintErrors.length} errors`
+          );
+        } catch (error) {
+          setEngineStatus('failed');
+          throw error;
+        }
+
+        // Update errors state
+        setErrors(lintErrors);
+        lastLintedRef.current = content;
+        logger.log('Updated errors state with', lintErrors.length, 'errors');
+
+        if (typeof chrome !== 'undefined' && chrome.runtime) {
+          const statsMessage: LintStatsMessage = {
+            type: LINT_STATS,
+            errors: lintErrors.filter((e) => e.severity === 'error').length,
+            warnings: lintErrors.filter((e) => e.severity === 'warning').length,
           };
-        });
-        setEngineStatus('ready');
-        logger.log(
-          `${settings.linterEngine} engine found ${lintErrors.length} errors`
-        );
+          chrome.runtime.sendMessage(statsMessage);
+        }
       } catch (error) {
-        setEngineStatus('failed');
-        throw error;
+        logger.error('Error during linting:', error);
+        logger.warn(
+          `${settings.linterEngine} failed, you may need to reload the page`
+        );
+      } finally {
+        setIsLinting(false);
+        logger.log(
+          `Lint completed in ${(performance.now() - lintStartTime).toFixed(0)}ms`
+        );
       }
-
-      // Update errors state
-      setErrors(lintErrors);
-      logger.log('Updated errors state with', lintErrors.length, 'errors');
-
-      if (typeof chrome !== 'undefined' && chrome.runtime) {
-        const statsMessage: LintStatsMessage = {
-          type: LINT_STATS,
-          errors: lintErrors.filter((e) => e.severity === 'error').length,
-          warnings: lintErrors.filter((e) => e.severity === 'warning').length,
-        };
-        chrome.runtime.sendMessage(statsMessage);
-      }
-    } catch (error) {
-      logger.error('Error during linting:', error);
-      logger.warn(
-        `${settings.linterEngine} failed, you may need to reload the page`
-      );
-    } finally {
-      isLintingRef.current = false;
-      setIsLinting(false);
-      logger.log(
-        `Lint completed in ${(performance.now() - lintStartTime).toFixed(0)}ms`
-      );
-    }
-  }, [domParser, codeMirrorManager, settings, engineClientRef]);
+    },
+    [domParser, codeMirrorManager, settings, engineClientRef]
+  );
 
   useEffect(() => {
-    runLinterRef.current = runLinter;
-  }, [runLinter]);
+    lintOnceRef.current = lintOnce;
+  }, [lintOnce]);
 
   /**
    * Detect theme on mount and re-detect whenever it might have changed.
    * Live-probed against real Kaggle DOM: `<html>`/`<body>` carry no
    * observable class/attribute signal in either mode, only computed
    * background colors differ (see KaggleDomParser.detectTheme), so there is
-   * no attribute to observe. runLinter() also re-detects on every lint.
+   * no attribute to observe. lintOnce() also re-detects on every lint.
    * detectTheme() still reads the real DOM background as the source of truth (not matchMedia's own value)
    * in case Kaggle ever adds an in-app override independent of it; the
    * media query here is only used as a "something may have changed,
@@ -603,12 +622,16 @@ export const ContentApp: React.FC = () => {
     if (!settingsLoaded) return undefined;
 
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleRelint = () => {
+    let edited = false;
+    const scheduleRelint = (isEdit: boolean) => {
+      edited = edited || isEdit;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         logger.log('Auto re-lint after edit');
-        runLinterRef.current();
+        // Cells also come and go on scroll, so check that something changed.
+        runLinterRef.current(!edited);
+        edited = false;
       }, 800);
     };
 
@@ -618,7 +641,7 @@ export const ContentApp: React.FC = () => {
 
     const observer = new MutationObserver((mutations) => {
       if (hasNewCell(mutations)) {
-        scheduleRelint();
+        scheduleRelint(false);
         return;
       }
       for (const mutation of mutations) {
@@ -629,7 +652,7 @@ export const ContentApp: React.FC = () => {
               node.querySelector('.jp-Cell'))
         );
         if (removedCell) {
-          scheduleRelint();
+          scheduleRelint(false);
           return;
         }
         const target = mutation.target;
@@ -651,7 +674,7 @@ export const ContentApp: React.FC = () => {
             document.activeElement instanceof Element &&
             document.activeElement.closest('.cm-content') === mutatedContent;
           if (editorHasFocus) {
-            scheduleRelint();
+            scheduleRelint(true);
             return;
           }
         }
@@ -747,7 +770,7 @@ export const ContentApp: React.FC = () => {
       theme={theme}
       onErrorClick={handleErrorClick}
       onIgnoreCode={handleIgnoreCode}
-      onRefresh={runLinter}
+      onRefresh={() => runLinterRef.current()}
       onClose={() => setVisible(false)}
       isLoading={isLinting}
       engineStatus={engineStatus}
